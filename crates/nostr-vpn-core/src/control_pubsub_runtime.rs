@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::{NostrPubsubConfig, NostrPubsubMode};
 use crate::control_pubsub::{
@@ -37,6 +37,11 @@ use tokio::task::JoinHandle;
 
 const STORE_VERSION: u8 = 1;
 const STORE_MAX_EVENTS: usize = 1_024;
+/// Longest a deferred change (a peer rating, an expiry) waits before the
+/// event store file is rewritten.
+const STORE_PERSIST_INTERVAL: Duration = Duration::from_secs(30);
+/// A store temp file this old belongs to a writer that died mid-write.
+const STALE_STORE_TEMP_AGE: Duration = Duration::from_mins(10);
 const COMMAND_CAPACITY: usize = 64;
 const MAX_PUBSUB_PEERS: usize = 64;
 const MAINTENANCE_TICK_INTERVAL: Duration = Duration::from_secs(1);
@@ -551,6 +556,9 @@ async fn run(
             }
         }
     }
+    if let Err(error) = events.lock().await.flush() {
+        tracing::warn!(%error, "failed to write control pubsub event store on shutdown");
+    }
 }
 
 async fn publish_local(context: PublishContext<'_>, event: Event) -> Result<bool> {
@@ -670,13 +678,14 @@ fn fips_advert_refresh_delay(event: &Event) -> Duration {
 
 async fn publish_policy_maintenance(context: PublishContext<'_>) {
     let now = now_ms();
-    if let Err(error) = context
-        .events
-        .lock()
-        .await
-        .prune_expired_events(now / 1_000)
     {
-        tracing::warn!(%error, "failed to prune expired control pubsub events");
+        let mut events = context.events.lock().await;
+        if let Err(error) = events.prune_expired_events(now / 1_000) {
+            tracing::warn!(%error, "failed to prune expired control pubsub events");
+        }
+        if let Err(error) = events.flush_if_due(Instant::now()) {
+            tracing::warn!(%error, "failed to write control pubsub event store");
+        }
     }
     let policy_events = match context
         .pubsub_policy
