@@ -400,12 +400,19 @@ impl ControlEventStore {
     }
 }
 
-/// Peer ratings are re-sent by peers and expire within minutes, so a crash
-/// that loses the last few seconds of them costs nothing. Everything else
-/// (paid offers and their tombstones, update announcements, the owner's
-/// graph) is rare and must survive a restart, so it is still written at once.
+/// Peer ratings (`fips.peer` and the like) arrive about once a second on the
+/// public mesh and churn the store through its event cap, while peers keep
+/// re-sending them; losing the last few seconds of them in a crash costs
+/// little. They are kept for up to 30 days, so do not rely on them expiring
+/// quickly. `vpn.exit` ratings are rare and paid-exit selection and
+/// `discover` read them from disk, so they are written at once, like
+/// everything else (paid offers and their tombstones, update announcements,
+/// the owner's graph).
 fn control_event_write_is_deferred(event: &Event) -> bool {
     u16::from(event.kind) == RATING_FACT_KIND
+        && rating_from_event(event)
+            .ok()
+            .is_some_and(|rating| rating.scope.as_deref().map(str::trim) != Some("vpn.exit"))
 }
 
 /// Removes temp files a killed writer left beside the store
@@ -792,6 +799,29 @@ mod tests {
         fs::create_dir_all(&directory).expect("event store directory");
         let path = directory.join("control-pubsub-events.json");
         (directory, path)
+    }
+
+    /// Paid-exit selection and `discover` read `vpn.exit` ratings from disk,
+    /// so the owner's own exit rating must not wait for the batch flush.
+    #[test]
+    fn vpn_exit_ratings_are_written_at_once() {
+        let (directory, path) = temp_store_path("vpn-exit-rating");
+        let mut store =
+            ControlEventStore::load(Some(path.clone()), test_update_events()).expect("event store");
+        let rating = rating_event(
+            &Keys::generate(),
+            &Keys::generate().public_key().to_hex(),
+            "vpn.exit",
+            0,
+            now_ms() / 1_000,
+        );
+        assert!(store.insert(rating.clone()).expect("insert vpn.exit rating"));
+        assert_eq!(store.writes, 1, "vpn.exit rating must be written at once");
+        let saved: StoredEventsFile =
+            serde_json::from_slice(&fs::read(&path).expect("persisted store"))
+                .expect("decode persisted store");
+        assert_eq!(saved.events, vec![rating]);
+        fs::remove_dir_all(directory).expect("remove event store directory");
     }
 
     /// The public FIPS mesh delivered a new peer rating about once a second
