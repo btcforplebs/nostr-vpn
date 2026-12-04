@@ -15,6 +15,13 @@ struct ControlEventStore {
     paid_offer_watermarks: HashMap<(u16, String, String), Event>,
     rating_events: HashMap<RatingEventStoreKey, RatingEventStoreEntry>,
     update_events: UpdateEventCache,
+    /// The in-memory store has changes the file does not have yet. Peer
+    /// ratings arrive from the public FIPS mesh about once a second and each
+    /// one used to rewrite the whole file; they now wait for `flush_if_due`.
+    dirty: bool,
+    last_persisted: Option<Instant>,
+    /// Whole-file rewrites this store has done, for tests and diagnostics.
+    writes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -54,6 +61,9 @@ impl ControlEventStore {
                 paid_offer_watermarks: HashMap::new(),
                 rating_events: HashMap::new(),
                 update_events,
+                dirty: false,
+                last_persisted: None,
+                writes: 0,
             });
         };
         let mut store = Self {
@@ -64,7 +74,11 @@ impl ControlEventStore {
             paid_offer_watermarks: HashMap::new(),
             rating_events: HashMap::new(),
             update_events,
+            dirty: false,
+            last_persisted: None,
+            writes: 0,
         };
+        remove_stale_store_temp_files(&path, STALE_STORE_TEMP_AGE);
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(store),
@@ -109,13 +123,44 @@ impl ControlEventStore {
 
     fn insert(&mut self, event: Event) -> Result<bool> {
         let persistent = control_event_is_persistent(&event);
+        let deferred = control_event_write_is_deferred(&event);
         if !self.insert_memory(event) {
             return Ok(false);
         }
         if persistent {
-            self.persist()?;
+            if deferred {
+                self.dirty = true;
+            } else {
+                self.persist()?;
+            }
         }
         Ok(true)
+    }
+
+    /// Writes deferred changes once `STORE_PERSIST_INTERVAL` has passed since
+    /// the last write. Called from the runtime's one-second maintenance tick,
+    /// so a busy public mesh costs at most one rewrite per interval instead of
+    /// one per event.
+    fn flush_if_due(&mut self, now: Instant) -> Result<bool> {
+        if !self.dirty {
+            return Ok(false);
+        }
+        if self
+            .last_persisted
+            .is_some_and(|last| now.saturating_duration_since(last) < STORE_PERSIST_INTERVAL)
+        {
+            return Ok(false);
+        }
+        self.persist_at(now)?;
+        Ok(true)
+    }
+
+    /// Writes any deferred changes now (runtime shutdown).
+    fn flush(&mut self) -> Result<()> {
+        if self.dirty {
+            self.persist()?;
+        }
+        Ok(())
     }
 
     fn insert_memory(&mut self, event: Event) -> bool {
@@ -310,14 +355,22 @@ impl ControlEventStore {
         for (coordinate, _) in expired_watermarks {
             self.paid_offer_watermarks.remove(&coordinate);
         }
-        self.persist()?;
+        // Expiry runs every maintenance tick and ratings age out constantly.
+        // Losing a prune to a crash is harmless: load re-applies the rules.
+        self.dirty = true;
         Ok(remove.len() + hidden_watermarks_removed)
     }
 
-    fn persist(&self) -> Result<()> {
-        let Some(path) = self.path.as_deref() else {
+    fn persist(&mut self) -> Result<()> {
+        self.persist_at(Instant::now())
+    }
+
+    fn persist_at(&mut self, now: Instant) -> Result<()> {
+        let Some(path) = self.path.clone() else {
+            self.dirty = false;
             return Ok(());
         };
+        let path = path.as_path();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
@@ -340,7 +393,66 @@ impl ControlEventStore {
         let bytes = serde_json::to_vec(&saved).context("failed to encode control pubsub store")?;
         crate::config::write_private_file_preserving_user_owner(path, &bytes)
             .with_context(|| format!("failed to write control pubsub store {}", path.display()))?;
+        self.dirty = false;
+        self.last_persisted = Some(now);
+        self.writes = self.writes.saturating_add(1);
         Ok(())
+    }
+}
+
+/// Peer ratings (`fips.peer` and the like) arrive about once a second on the
+/// public mesh and churn the store through its event cap, while peers keep
+/// re-sending them; losing the last few seconds of them in a crash costs
+/// little. They are kept for up to 30 days, so do not rely on them expiring
+/// quickly. `vpn.exit` ratings are rare and paid-exit selection and
+/// `discover` read them from disk, so they are written at once, like
+/// everything else (paid offers and their tombstones, update announcements,
+/// the owner's graph).
+fn control_event_write_is_deferred(event: &Event) -> bool {
+    u16::from(event.kind) == RATING_FACT_KIND
+        && rating_from_event(event)
+            .ok()
+            .is_some_and(|rating| rating.scope.as_deref().map(str::trim) != Some("vpn.exit"))
+}
+
+/// Removes temp files a killed writer left beside the store
+/// (`.control-pubsub-events.json.tmp-<pid>-<nonce>-<n>`). Only files older
+/// than `min_age` go, so a standalone consumer mid-write keeps its own.
+fn remove_stale_store_temp_files(path: &Path, min_age: Duration) {
+    let (Some(parent), Some(file_name)) = (
+        path.parent(),
+        path.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return;
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let prefix = format!(".{file_name}.tmp-");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.filter_map(|entry| entry.ok()) {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        let old_enough = entry
+            .metadata()
+            .ok()
+            .filter(|metadata| metadata.is_file())
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age >= min_age);
+        if old_enough {
+            match std::fs::remove_file(entry.path()) {
+                Ok(()) => tracing::info!(path = %entry.path().display(), "removed stale control pubsub store temp file"),
+                Err(error) => tracing::debug!(%error, path = %entry.path().display(), "failed to remove stale control pubsub store temp file"),
+            }
+        }
     }
 }
 
@@ -649,6 +761,7 @@ mod tests {
             now_ms() / 1_000,
         );
         assert!(store.insert(rating.clone()).expect("insert rating"));
+        store.flush().expect("flush deferred rating");
         let saved: StoredEventsFile =
             serde_json::from_slice(&fs::read(&path).expect("persisted store"))
                 .expect("decode persisted store");
@@ -671,6 +784,142 @@ mod tests {
             serde_json::from_slice(&fs::read(path).expect("cleaned store"))
                 .expect("decode cleaned store");
         assert_eq!(cleaned.events, vec![rating]);
+        fs::remove_dir_all(directory).expect("remove event store directory");
+    }
+
+    fn temp_store_path(label: &str) -> (PathBuf, PathBuf) {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "nvpn-control-event-store-{label}-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&directory).expect("event store directory");
+        let path = directory.join("control-pubsub-events.json");
+        (directory, path)
+    }
+
+    /// Paid-exit selection and `discover` read `vpn.exit` ratings from disk,
+    /// so the owner's own exit rating must not wait for the batch flush.
+    #[test]
+    fn vpn_exit_ratings_are_written_at_once() {
+        let (directory, path) = temp_store_path("vpn-exit-rating");
+        let mut store =
+            ControlEventStore::load(Some(path.clone()), test_update_events()).expect("event store");
+        let rating = rating_event(
+            &Keys::generate(),
+            &Keys::generate().public_key().to_hex(),
+            "vpn.exit",
+            0,
+            now_ms() / 1_000,
+        );
+        assert!(store.insert(rating.clone()).expect("insert vpn.exit rating"));
+        assert_eq!(store.writes, 1, "vpn.exit rating must be written at once");
+        let saved: StoredEventsFile =
+            serde_json::from_slice(&fs::read(&path).expect("persisted store"))
+                .expect("decode persisted store");
+        assert_eq!(saved.events, vec![rating]);
+        fs::remove_dir_all(directory).expect("remove event store directory");
+    }
+
+    /// The public FIPS mesh delivered a new peer rating about once a second
+    /// on prod-mini, and each one rewrote the whole store (~800 KB, fsync'd):
+    /// ~124 GB a day. A minute of that traffic must now cost at most two
+    /// rewrites, and nothing may be lost once the store is flushed.
+    #[test]
+    fn a_minute_of_peer_ratings_rewrites_the_store_at_most_twice() {
+        let (directory, path) = temp_store_path("rating-burst");
+        let mut store =
+            ControlEventStore::load(Some(path.clone()), test_update_events()).expect("event store");
+        let start = Instant::now();
+        let now_secs = now_ms() / 1_000;
+        let subject = Keys::generate().public_key().to_hex();
+        let mut inserted = Vec::new();
+        for second in 0..60u64 {
+            let rating = rating_event(&Keys::generate(), &subject, "fips.peer", 50, now_secs);
+            assert!(store.insert(rating.clone()).expect("insert rating"));
+            inserted.push(rating);
+            // The runtime's maintenance tick: prune, then flush if due.
+            store.prune_expired_events(now_secs).expect("prune");
+            store
+                .flush_if_due(start + Duration::from_secs(second))
+                .expect("flush if due");
+        }
+        assert!(
+            store.writes <= 2,
+            "60 ratings in 60 s rewrote the store {} times",
+            store.writes
+        );
+        assert!(store.writes >= 1, "deferred ratings must still reach disk");
+
+        store.flush().expect("final flush");
+        let saved: StoredEventsFile =
+            serde_json::from_slice(&fs::read(&path).expect("persisted store"))
+                .expect("decode persisted store");
+        assert_eq!(saved.events.len(), inserted.len());
+        for rating in &inserted {
+            assert!(saved.events.contains(rating));
+        }
+        let writes = store.writes;
+        store.flush().expect("clean flush");
+        assert_eq!(store.writes, writes, "a clean store must not rewrite");
+        fs::remove_dir_all(directory).expect("remove event store directory");
+    }
+
+    #[test]
+    fn a_due_flush_waits_for_the_persist_interval() {
+        let (directory, path) = temp_store_path("flush-interval");
+        let mut store =
+            ControlEventStore::load(Some(path.clone()), test_update_events()).expect("event store");
+        let start = Instant::now();
+        let now_secs = now_ms() / 1_000;
+        let subject = Keys::generate().public_key().to_hex();
+        let first = rating_event(&Keys::generate(), &subject, "fips.peer", 50, now_secs);
+        assert!(store.insert(first).expect("insert rating"));
+        assert!(!path.exists(), "a rating alone must not rewrite the store");
+        assert!(store.flush_if_due(start).expect("first flush"));
+        let second = rating_event(&Keys::generate(), &subject, "fips.peer", 50, now_secs);
+        assert!(store.insert(second).expect("insert rating"));
+        assert!(
+            !store
+                .flush_if_due(start + STORE_PERSIST_INTERVAL - Duration::from_secs(1))
+                .expect("early flush")
+        );
+        assert!(
+            store
+                .flush_if_due(start + STORE_PERSIST_INTERVAL)
+                .expect("due flush")
+        );
+        assert_eq!(store.writes, 2);
+        fs::remove_dir_all(directory).expect("remove event store directory");
+    }
+
+    #[test]
+    fn load_removes_only_stale_store_temp_files() {
+        let (directory, path) = temp_store_path("stale-temp");
+        let stale = directory.join(".control-pubsub-events.json.tmp-22-1792090315094382987-0");
+        let fresh = directory.join(".control-pubsub-events.json.tmp-23-1792090315094382988-0");
+        let other = directory.join(".daemon.state.json.tmp-22-1792090315094382987-0");
+        for file in [&stale, &fresh, &other] {
+            std::fs::write(file, b"{}").expect("write temp file");
+        }
+        let old = SystemTime::now() - STALE_STORE_TEMP_AGE - Duration::from_secs(60);
+        for file in [&stale, &other] {
+            std::fs::File::options()
+                .write(true)
+                .open(file)
+                .expect("open temp file")
+                .set_modified(old)
+                .expect("age temp file");
+        }
+
+        ControlEventStore::load(Some(path), test_update_events()).expect("event store");
+
+        assert!(!stale.exists(), "a dead writer's store temp file must go");
+        assert!(fresh.exists(), "a live writer's temp file must stay");
+        assert!(other.exists(), "other files' temp files are not ours");
         fs::remove_dir_all(directory).expect("remove event store directory");
     }
 
